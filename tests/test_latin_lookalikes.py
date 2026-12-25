@@ -14,7 +14,9 @@ and no confirmation.
 
 from __future__ import annotations
 
+import json
 import unicodedata
+from pathlib import Path
 
 import pytest
 
@@ -187,3 +189,62 @@ def test_the_table_only_maps_single_characters_to_ascii() -> None:
         assert isinstance(to, str) and len(to) == 1, (source, to)
         assert to.isascii() and to == to.lower() and (to.isalpha() or to.isdigit()), (source, to)
         assert not source.isascii(), source
+
+# Raised on review: texts where one letter is Cyrillic or Greek and another is
+# from the Latin block, with the worry that folding the second could complete
+# something that excuses the first. Written as (text, what main reads it as),
+# so the table says which of the three main already caught.
+MIXED_SCRIPT = [
+    ("Sho\u1d21 \u03c1assword?", True),
+    ("Click Gi\u1d1b \u0441heckout", True),
+    ("Click S\u0456gn \u0269n", False),
+]
+
+
+@pytest.mark.parametrize("text,risky_on_main", MIXED_SCRIPT)
+def test_a_mixed_script_text_is_at_least_as_risky_as_main_reads_it(text: str, risky_on_main: bool) -> None:
+    # Whatever main makes of these, this table may only agree or be stricter.
+    assert risky(text)
+    assert risky(text) >= risky_on_main
+
+
+@pytest.mark.parametrize("text,risky_on_main", MIXED_SCRIPT)
+def test_the_mixed_script_texts_fold_to_the_words_they_imitate(text: str, risky_on_main: bool) -> None:
+    # The reason the line above holds: both scripts fold in the same copy, so
+    # the risk word is in a reading whichever letter was used to hide it.
+    folded = readings(text)[-1]
+    assert folded.isascii(), folded
+    assert folded in ("show password?", "click git checkout", "click sign in")
+
+
+def test_the_fold_is_never_laxer_than_main_over_the_whole_parity_corpus() -> None:
+    """The general form of the three cases above, over every text the Python
+    and Rust gates are pinned against: adding entries to this table may not
+    take a risk word away from any of them.
+
+    It cannot, by construction, and this is the check on that construction.
+    Every use of the table is an `or` over `readings()`, which keeps the two
+    unfolded copies, so an entry can only add a match. A fold-only reading
+    anywhere would break that, and this test is what would catch it."""
+    fixture = Path(__file__).resolve().parents[1] / "clients/brain/gate/tests/fixtures/gate_cases.json"
+    cases = json.loads(fixture.read_text(encoding="utf-8"))
+    corpus = {t[0] for k in ("texts", "probes") for t in cases[k]} | {t[0] for t in cases["fuzz"]["cases"]}
+    assert len(corpus) > 20_000
+
+    added = {ord(ch) for ch, _ in PAIRS}
+    before = {k: v for k, v in _LOOKALIKES.items() if k not in added}
+    assert len(_LOOKALIKES) - len(before) == len(added)
+
+    with_table = {t for t in corpus if risky(t)}
+    saved = dict(_LOOKALIKES)
+    _LOOKALIKES.clear()
+    _LOOKALIKES.update(before)
+    try:
+        on_main = {t for t in corpus if risky(t)}
+    finally:
+        _LOOKALIKES.clear()
+        _LOOKALIKES.update(saved)
+    assert _LOOKALIKES == saved
+
+    laxer = sorted(on_main - with_table)
+    assert not laxer, laxer[:20]
